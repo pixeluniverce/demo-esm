@@ -81,3 +81,12 @@ create index if not exists ix_pbi_item on production_batch_items(item_id);
 create index if not exists ix_edd_emp on employee_daily_distributions(employee_id, work_date);
 create index if not exists ix_adv_emp on employee_advances(employee_id, tx_date);
 create index if not exists ix_pay_emp on employee_payments(employee_id, tx_date);
+create table if not exists employee_logins(
+  employee_id int primary key references employees(id) on delete cascade,
+  username text not null unique, password_hash text not null,
+  must_change boolean not null default true, active boolean not null default true,
+  pw_version int not null default 1, last_login timestamptz, created_at timestamptz not null default now());
+create table if not exists login_attempts(
+  id serial primary key, username text not null, ip text, created_at timestamptz not null default now());
+create index if not exists ix_login_attempts on login_attempts(username, created_at);
+insert into business_settings(key,value) values ('company_address',''),('company_phone',''),('company_email',''),('company_gstin',''),('company_footer','') on conflict (key) do nothing;

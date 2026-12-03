@@ -7,6 +7,9 @@ import { Stat, Head } from '@/components/ui';
 import Del from '@/components/Del';
 import Confirm from '@/components/Confirm';
 import PrintBtn from '@/components/PrintBtn';
+import CompanyHeader from '@/components/CompanyHeader';
+import LoginBox from '@/components/LoginBox';
+import { getCompany } from '@/lib/company';
 
 const tabs = [['overview', 'Overview'], ['earn', 'Daily earnings'], ['att', 'Attendance'], ['adv', 'Advance history'], ['pay', 'Payment history'], ['monthly', 'Monthly statements'], ['cycles', 'Previous periods']];
 const DelForm = ({ action, id }) => (<form action={action}><input type="hidden" name="id" value={id} /><Del /></form>);
@@ -24,6 +27,9 @@ export default async function Profile({ params, searchParams }) {
       from employee_daily_distributions where employee_id=${id}`,
     sql`select id, name from employee_groups where active order by name`,
   ]);
+  let login = null;
+  try { [login] = await sql`select active, must_change, last_login::text last_login from employee_logins where employee_id=${id}`; } catch {}
+  const company = (await getCompany()).name;
   let rows = [];
   if (tab === 'earn' || tab === 'overview')
     rows = await sql`select x.work_date::text d, g.name gname, x.pool, x.status, x.share, x.cycle from employee_daily_distributions x join daily_groups g on g.id=x.daily_group_id where x.employee_id=${id} order by x.work_date desc, x.id desc limit ${tab === 'overview' ? 5 : 300}`;
@@ -38,6 +44,7 @@ export default async function Profile({ params, searchParams }) {
       union all select to_char(tx_date,'YYYY-MM'), 0, 0, amount from employee_payments where employee_id=${id}) t group by m order by m desc`;
   return (
     <>
+      <CompanyHeader />
       <Head t={`${e.name} (${e.code})`}><PrintBtn label="Print statement" /></Head>
       {searchParams.err && <p className="mb-3 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-700">{searchParams.err}</p>}
       <p className="mb-4 text-sm text-slate-600">{e.mobile} {e.address && `· ${e.address}`} · Joined {e.joining_date} · {e.active ? 'Active' : 'Inactive'} · Permanent group: {e.gname || 'none'} · <b>Current period: {e.cycle_no}</b></p>
@@ -68,6 +75,7 @@ export default async function Profile({ params, searchParams }) {
         <p className="mb-3 text-sm text-slate-600">Use this when you have paid all the work and the employee goes home. The remaining balance ({inr(e.balance)}) is recorded as a final payment, this period is saved under Previous periods, and when the employee returns they start period {e.cycle_no + 1} at ₹0. All history stays safe.</p>
         <form action={closeCycle}><input type="hidden" name="id" value={e.id} /><Confirm msg={`Close period ${e.cycle_no} for ${e.name}? A final payment of ₹${e.balance.toFixed(2)} will be recorded and the new period will start at ₹0.`}>Settle and start new period</Confirm></form>
       </div>
+      <LoginBox emp={{ id: e.id, name: e.name, code: e.code }} login={login || null} company={company} />
       <details className="card no-print mt-6">
         <summary className="cursor-pointer font-medium text-navy">Edit employee</summary>
         <form action={updateEmployee} className="mt-3 grid gap-3 md:grid-cols-3">

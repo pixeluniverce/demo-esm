@@ -12,6 +12,18 @@ Group-wise production and piece-rate earnings. Next.js 14 + Neon Postgres + Verc
 ## Updating an existing install (keeps your data)
 Run `migrate_v2.sql` once in the Neon SQL Editor, then upload the new files to GitHub.
 
+## Update (adds app install, company profile and employee logins)
+1. Neon > SQL Editor > run `update.sql` (adds new tables only; your data is not touched).
+2. Upload these files to GitHub (replace same-named files). Vercel redeploys. No new environment variables.
+3. Log in as admin > **Settings**: add company details and upload the logo.
+4. **Employees** page > *Create logins for all employees*, print the slips and hand them out.
+   Employees sign in with their Login ID (EMP005) or mobile number, set their own password, and see only their own work, attendance, advances and payments.
+5. Install as an app: Android/Chrome/Edge show *Install app*; on iPhone use Safari > Share > Add to Home Screen.
+
+## Roles
+- **Admin**: full access (password from `ADMIN_PASSWORD`).
+- **Employee**: can open only `/me/*` (their own data). The employee id comes from a signed cookie and every query is limited to it. The server blocks employees from every admin page and action.
+
 ## Daily workflow
 1. Daily Groups & Attendance: pick date, create groups (or copy yesterday), assign employees, set attendance.
 2. Daily Production: pick group, enter items and quantities, Save (several batches allowed).

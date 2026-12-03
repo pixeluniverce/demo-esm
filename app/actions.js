@@ -1,9 +1,10 @@
 'use server';
 import { sql, today } from '@/lib/db';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
-import { token } from '@/lib/auth';
+import { token, cookieOpts } from '@/lib/auth';
+import { signEmp, hashPw, checkPw, tempPw } from '@/lib/crypto.mjs';
 import { balances } from '@/lib/data';
 import { loadGroup } from '@/lib/engine';
 import { fromPaise } from '@/lib/split.mjs';
@@ -15,14 +16,42 @@ const n = (f, k) => Number(f.get(k) || 0);
 const ST = ['Present', 'Half Day', 'Absent', 'Leave'];
 const audit = (a, d) => sql`insert into audit_logs(action,detail) values(${a},${d})`;
 
-export async function login(f) {
+const ipOf = () => (headers().get('x-forwarded-for') || '').split(',')[0].trim();
+// Rate limit: 5 wrong passwords per login id in 15 minutes. If the table is missing (update.sql not run) the limit is skipped, never blocking the admin.
+async function blocked(id) { try { const [r] = await sql`select count(*)::int n from login_attempts where username=${id} and created_at>now()-interval '15 minutes'`; return r.n >= 5; } catch { return false; } }
+async function failed(id) { try { await sql`delete from login_attempts where created_at<now()-interval '1 day'`; await sql`insert into login_attempts(username,ip) values(${id},${ipOf()})`; } catch {} }
+async function cleared(id) { try { await sql`delete from login_attempts where username=${id}`; } catch {} }
+
+export async function login(f) { // admin
+  const id = '__admin__';
+  if (await blocked(id)) redirect('/login?t=admin&e=2');
   if (process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET && s(f, 'password') === process.env.ADMIN_PASSWORD) {
-    cookies().set('sess', token(), { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: 2592000, path: '/' });
+    await cleared(id);
+    cookies().set('sess', token(), cookieOpts(30));
+    cookies().delete('esess');
     redirect('/');
   }
-  redirect('/login?e=1');
+  await failed(id);
+  redirect('/login?t=admin&e=1');
 }
-export async function logout() { cookies().delete('sess'); redirect('/login'); }
+export async function loginEmployee(f) {
+  const id = s(f, 'username').toLowerCase(), pw = String(f.get('password') ?? '');
+  if (!id || !pw || !process.env.SESSION_SECRET) redirect('/login?e=1');
+  if (await blocked(id)) redirect('/login?e=2');
+  let u;
+  try {
+    [u] = await sql`select l.employee_id, l.password_hash, l.pw_version, l.active, e.active eactive from employee_logins l join employees e on e.id=l.employee_id
+      where lower(l.username)=${id} or e.mobile=${id} order by (lower(l.username)=${id}) desc limit 1`;
+  } catch { redirect('/login?e=3'); }
+  const good = checkPw(pw, u ? u.password_hash : 'x:y') && u && u.active && u.eactive;
+  if (!good) { await failed(id); redirect('/login?e=1'); }
+  await cleared(id);
+  await sql`update employee_logins set last_login=now() where employee_id=${u.employee_id}`;
+  cookies().set('esess', signEmp(u.employee_id, u.pw_version), cookieOpts(7));
+  cookies().delete('sess');
+  redirect('/me');
+}
+export async function logout() { cookies().delete('sess'); cookies().delete('esess'); redirect('/login'); }
 
 // ---------- employees & permanent groups ----------
 export async function addEmployee(f) {
@@ -248,7 +277,55 @@ export async function deletePayment(f) { ok(); const id = n(f, 'id'); await sql`
 // ---------- settings (affect only FUTURE finalizations) ----------
 export async function saveSettings(f) {
   ok();
-  const kv = [['business_name', s(f, 'business_name') || 'Mahadev Cement Product'], ['weight_present', String(n(f, 'weight_present') || 1)], ['weight_half', String(n(f, 'weight_half'))]];
+  const kv = [['weight_present', String(n(f, 'weight_present') || 1)], ['weight_half', String(n(f, 'weight_half'))]];
   await sql.transaction((t) => kv.map(([k, v]) => t`insert into business_settings(key,value) values(${k},${v}) on conflict (key) do update set value=excluded.value`));
   done();
+}
+
+// ---------- employee app logins (admin only) ----------
+const slip = (e, pw) => ({ id: e.id, name: e.name, code: e.code, username: e.code.toLowerCase(), password: pw });
+export async function createLogin(f) { // create OR reset
+  ok();
+  const [e] = await sql`select id, code, name from employees where id=${n(f, 'id')}`;
+  if (!e) return { ok: false, msg: 'Employee not found.' };
+  const pw = s(f, 'password') || tempPw();
+  if (pw.length < 4) return { ok: false, msg: 'Password must be at least 4 characters.' };
+  await sql`insert into employee_logins(employee_id,username,password_hash,must_change) values(${e.id},${e.code.toLowerCase()},${hashPw(pw)},true)
+    on conflict (employee_id) do update set password_hash=excluded.password_hash, must_change=true, active=true, pw_version=employee_logins.pw_version+1`;
+  await audit('login_set', `employee ${e.code}`);
+  done();
+  return { ok: true, rows: [slip(e, pw)] };
+}
+export async function toggleLogin(f) {
+  ok();
+  await sql`update employee_logins set active = not active, pw_version = pw_version + 1 where employee_id=${n(f, 'id')}`;
+  await audit('login_toggle', `employee id ${n(f, 'id')}`);
+  done();
+}
+export async function createAllLogins() {
+  ok();
+  const emps = await sql`select e.id, e.code, e.name from employees e where e.active and not exists (select 1 from employee_logins l where l.employee_id=e.id) order by e.id`;
+  if (!emps.length) return { ok: true, rows: [] };
+  const rows = emps.map((e) => slip(e, tempPw()));
+  await sql.transaction((t) => rows.map((r) => t`insert into employee_logins(employee_id,username,password_hash,must_change) values(${r.id},${r.username},${hashPw(r.password)},true) on conflict (employee_id) do nothing`));
+  await audit('login_bulk', `${rows.length} logins created`);
+  done();
+  return { ok: true, rows };
+}
+
+// ---------- company profile and logo ----------
+export async function saveCompany(f) {
+  ok();
+  const kv = [['business_name', s(f, 'business_name') || 'Mahadev Cement Product'], ['company_address', s(f, 'company_address')], ['company_phone', s(f, 'company_phone')],
+    ['company_email', s(f, 'company_email')], ['company_gstin', s(f, 'company_gstin')], ['company_footer', s(f, 'company_footer')]];
+  const logo = s(f, 'logo');
+  if (f.get('remove_logo') === 'on') kv.push(['logo', ''], ['logo_v', '']);
+  else if (logo) {
+    if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(logo) || logo.length > 800000) return;
+    kv.push(['logo', logo], ['logo_v', String(Date.now())]);
+  }
+  await sql.transaction((t) => kv.map(([k, v]) => t`insert into business_settings(key,value) values(${k},${v}) on conflict (key) do update set value=excluded.value`));
+  await audit('company_saved', 'company profile updated');
+  done();
+  redirect('/settings?saved=1');
 }
